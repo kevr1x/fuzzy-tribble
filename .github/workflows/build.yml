@@ -2,7 +2,7 @@ name: Build Android APK
 
 on:
   push:
-    branches: [ main, master, glavnaya ]
+    branches: [ main, master, glavnaya, главный ]
   workflow_dispatch:
 
 jobs:
@@ -10,52 +10,223 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-    - name: Set up Node.js
-      uses: actions/setup-node@v4
-      with:
-        node-version: '20'
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
 
-    - name: Set up JDK 21
-      uses: actions/setup-java@v4
-      with:
-        java-version: '21'
-        distribution: 'temurin'
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
 
-    - name: Install Android SDK packages
-      run: |
-        SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager 2>/dev/null | head -n 1)
-        if [ -z "$SDKMANAGER" ]; then
-          SDKMANAGER=$(find /usr/local/lib/android/sdk/cmdline-tools -name sdkmanager | head -n 1)
-        fi
-        echo "Using sdkmanager: $SDKMANAGER"
-        yes | "$SDKMANAGER" --licenses || true
-        "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+      - name: Install Android SDK packages
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager 2>/dev/null | head -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find /usr/local/lib/android/sdk/cmdline-tools -name sdkmanager 2>/dev/null | head -n 1)
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found"
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
-    - name: Install npm dependencies
-      run: npm ci
+      - name: Install npm dependencies
+        run: npm ci
 
-    - name: Prepare www folder
-      run: |
-        mkdir -p www
-        cp index.html color-cards.html capacitor.config.json tailwind.css manifest.json icon.png icon-fg.png sw.js www/
-        cp JetBrainsMono-Regular.ttf JetBrainsMono-Bold.ttf www/
+      - name: Prepare www folder
+        run: |
+          rm -rf www
+          mkdir -p www
+          REQUIRED_FILES="index.html color-cards.html tailwind.css manifest.json sw.js icon.png icon-fg.png JetBrainsMono-Regular.ttf JetBrainsMono-Bold.ttf"
+          for f in $REQUIRED_FILES; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing required file: $f"
+              exit 1
+            fi
+            cp "$f" www/
+          done
+          # Если бильярд присутствует в репозитории, он также попадёт в APK.
+          if [ -f billiards.html ]; then cp billiards.html www/; fi
+          echo "www contents:"
+          ls -la www
 
-    - name: Add Android platform
-      run: npx cap add android
+      - name: Inject build version into sw.js
+        run: |
+          BUILD_VERSION="$(date -u +%Y%m%d%H%M%S)-${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-0}"
+          export BUILD_VERSION
+          python3 - <<'PYEOF'
+          import os, re
+          from pathlib import Path
 
-    - name: Sync Capacitor
-      run: npx cap sync android
+          path = Path('www/sw.js')
+          text = path.read_text(encoding='utf-8')
+          # Поддерживаются и исходный __BUILD_VERSION__, и ранее выданный SW
+          # со строковой константой BUILD_VERSION.
+          pattern = r"(\bconst\s+BUILD_VERSION\s*=\s*)['\"][^'\"]*['\"]"
+          text, count = re.subn(pattern, lambda m: m.group(1) + "'" + os.environ['BUILD_VERSION'] + "'", text, count=1)
+          if count != 1:
+              raise SystemExit('::error::BUILD_VERSION constant not found in www/sw.js')
+          path.write_text(text, encoding='utf-8')
+          print('Build version:', os.environ['BUILD_VERSION'])
+          PYEOF
 
-    - name: Build debug APK
-      run: |
-        chmod +x android/gradlew
-        cd android && ./gradlew assembleDebug
+      - name: Add Android platform
+        run: npx cap add android
 
-    - name: Upload APK
-      uses: actions/upload-artifact@v4
-      with:
-        name: app-debug-apk
-        path: android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Patch MainActivity for Android back gesture
+        run: |
+          MAIN_JAVA=$(find android/app/src/main/java -name "MainActivity.java" | head -n 1)
+          if [ -z "$MAIN_JAVA" ]; then
+            echo "::error::MainActivity.java not found"
+            exit 1
+          fi
+          PKG=$(grep -oE 'package [a-zA-Z0-9_.]+' "$MAIN_JAVA" | head -n 1 | awk '{print $2}')
+          if [ -z "$PKG" ]; then
+            echo "::error::MainActivity package not found"
+            exit 1
+          fi
+          export MAIN_JAVA PKG
+          python3 - <<'PYEOF'
+          import os
+          from pathlib import Path
+
+          package = os.environ['PKG']
+          source = '''package PACKAGE_NAME;
+
+          import android.os.Bundle;
+          import androidx.activity.OnBackPressedCallback;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            @Override protected void onCreate(Bundle savedInstanceState) {
+              super.onCreate(savedInstanceState);
+              getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+                private void fallback() {
+                  setEnabled(false);
+                  try {
+                    getOnBackPressedDispatcher().onBackPressed();
+                  } finally {
+                    setEnabled(true);
+                  }
+                }
+
+                @Override public void handleOnBackPressed() {
+                  if (getBridge() == null || getBridge().getWebView() == null) {
+                    fallback();
+                    return;
+                  }
+                  getBridge().getWebView().evaluateJavascript(
+                    "(function(){try{return typeof window.__schedBack === 'function' && !!window.__schedBack();}catch(e){return false;}})();",
+                    result -> {
+                      if (!"true".equals(result)) fallback();
+                    }
+                  );
+                }
+              });
+            }
+          }
+          '''.replace('PACKAGE_NAME', package)
+          Path(os.environ['MAIN_JAVA']).write_text(source, encoding='utf-8')
+          print('MainActivity patched successfully:', os.environ['MAIN_JAVA'])
+          PYEOF
+
+      - name: Sync Capacitor
+        run: npx cap sync android
+
+      - name: Install Pillow
+        run: pip install --quiet Pillow
+
+      - name: Apply clean app icons
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          from PIL import Image, ImageOps
+
+          res_root = 'android/app/src/main/res'
+          sizes = {
+              'mipmap-mdpi': 48,
+              'mipmap-hdpi': 72,
+              'mipmap-xhdpi': 96,
+              'mipmap-xxhdpi': 144,
+              'mipmap-xxxhdpi': 192,
+          }
+          fg_sizes = {
+              'mipmap-mdpi': 108,
+              'mipmap-hdpi': 162,
+              'mipmap-xhdpi': 216,
+              'mipmap-xxhdpi': 324,
+              'mipmap-xxxhdpi': 432,
+          }
+          bg_rgba = (12, 12, 14, 255)
+          icon = Image.open('icon.png').convert('RGBA')
+          foreground = Image.open('icon-fg.png').convert('RGBA')
+
+          for folder, px in sizes.items():
+              out_dir = os.path.join(res_root, folder)
+              os.makedirs(out_dir, exist_ok=True)
+              fitted = ImageOps.fit(icon, (px, px), Image.Resampling.LANCZOS)
+              canvas = Image.new('RGBA', (px, px), bg_rgba)
+              canvas.alpha_composite(fitted)
+              canvas.convert('RGB').save(os.path.join(out_dir, 'ic_launcher.png'))
+              canvas.convert('RGB').save(os.path.join(out_dir, 'ic_launcher_round.png'))
+
+          bbox = foreground.getbbox()
+          if not bbox:
+              raise SystemExit('::error::icon-fg.png is fully transparent')
+          foreground = foreground.crop(bbox)
+          for folder, px in fg_sizes.items():
+              out_dir = os.path.join(res_root, folder)
+              os.makedirs(out_dir, exist_ok=True)
+              target_px = int(px * 0.68)
+              fitted = ImageOps.contain(foreground, (target_px, target_px), Image.Resampling.LANCZOS)
+              canvas = Image.new('RGBA', (px, px), (0, 0, 0, 0))
+              canvas.alpha_composite(fitted, ((px - fitted.width) // 2, (px - fitted.height) // 2))
+              canvas.save(os.path.join(out_dir, 'ic_launcher_foreground.png'))
+
+          values_dir = os.path.join(res_root, 'values')
+          os.makedirs(values_dir, exist_ok=True)
+          with open(os.path.join(values_dir, 'ic_launcher_background.xml'), 'w', encoding='utf-8') as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n'
+                      '<resources><color name="ic_launcher_background">#0c0c0e</color></resources>\n')
+
+          drawable_dir = os.path.join(res_root, 'drawable')
+          os.makedirs(drawable_dir, exist_ok=True)
+          with open(os.path.join(drawable_dir, 'ic_launcher_background.xml'), 'w', encoding='utf-8') as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n'
+                      '<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">\n'
+                      '  <solid android:color="#0c0c0e" />\n</shape>\n')
+
+          adaptive_dir = os.path.join(res_root, 'mipmap-anydpi-v26')
+          os.makedirs(adaptive_dir, exist_ok=True)
+          adaptive_icon = ('<?xml version="1.0" encoding="utf-8"?>\n'
+                           '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                           '  <background android:drawable="@color/ic_launcher_background" />\n'
+                           '  <foreground android:drawable="@mipmap/ic_launcher_foreground" />\n'
+                           '</adaptive-icon>\n')
+          for name in ('ic_launcher.xml', 'ic_launcher_round.xml'):
+              with open(os.path.join(adaptive_dir, name), 'w', encoding='utf-8') as f:
+                  f.write(adaptive_icon)
+          print('Legacy and adaptive app icons applied')
+          PYEOF
+
+      - name: Build debug APK
+        run: |
+          ls -la android
+          chmod +x android/gradlew
+          cd android
+          ./gradlew assembleDebug --stacktrace --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
