@@ -242,6 +242,33 @@ jobs:
             "$AAPT" dump badging app/build/outputs/apk/debug/app-debug.apk | grep -E '^application(-icon[^:]*|:)' || true
           fi
 
+      - name: Diagnose icon resources
+        run: |
+          mkdir -p icon-diagnostics
+          cp icon.png icon-diagnostics/source-icon.png
+          cp icon-fg.png icon-diagnostics/source-foreground.png
+          cp android/app/src/main/res/mipmap-xxxhdpi/schedule_icon.png icon-diagnostics/generated-icon.png
+          cp android/app/src/main/res/mipmap-xxxhdpi/schedule_icon_foreground.png icon-diagnostics/generated-foreground.png
+          cp android/app/src/main/AndroidManifest.xml icon-diagnostics/AndroidManifest.xml
+          echo "SHA-256 исходных картинок:"
+          sha256sum icon.png icon-fg.png
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          from zipfile import ZipFile
+          apk = Path('android/app/build/outputs/apk/debug/app-debug.apk')
+          with ZipFile(apk) as z:
+              names = [n for n in z.namelist() if 'schedule_icon' in n]
+              print('Файлы schedule_icon внутри APK:')
+              print('\n'.join(names) if names else '(имена ресурсов могут быть переименованы упаковщиком)')
+          PYEOF
+
+      - name: Upload icon diagnostics
+        uses: actions/upload-artifact@v4
+        with:
+          name: icon-diagnostics
+          path: icon-diagnostics/
+          if-no-files-found: error
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
